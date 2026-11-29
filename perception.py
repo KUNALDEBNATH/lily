@@ -1,4 +1,4 @@
-"""LILI perception: understand the screen without sending screenshots to a vision model.
+"""LILY perception: understand the screen without sending screenshots to a vision model.
 
 Priority (first source that yields elements wins):
   1. Browser DOM      (Playwright; re-read only when a MutationObserver says the page changed)
@@ -103,7 +103,7 @@ _JS_EXTRACT = r"""
     const host = el.closest('li,article,section,tr,form,[role=listitem]');
     out.push({id, role: roleOf(el), name: nameOf(el).replace(/\s+/g, ' ').slice(0, 120),
       desc: (el.getAttribute('title') || el.getAttribute('aria-description') || '').slice(0, 160),
-      ctx: host ? (host.innerText || '').replace(/\s+/g, ' ').slice(0, 160) : '',
+      ctx: host ? (host.innerText || '').replace(/\s+/g, ' ').slice(0, location.hostname.endsWith('youtube.com') ? 500 : 160) : '',
       state: {disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
               checked: !!el.checked || el.getAttribute('aria-checked') === 'true',
               expanded: el.getAttribute('aria-expanded') === 'true',
@@ -157,6 +157,17 @@ class UIAReader:
     """Read-only Windows UI Automation via pywinauto. Not testable off-Windows; the tests use a mock with the
     same controls() interface, and `python main.py doctor` reports whether this one works on your machine."""
 
+    @staticmethod
+    def _hyperlink_url(info):
+        from pywinauto.controls.uiawrapper import UIAWrapper
+        from pywinauto.uia_defines import NoPatternInterfaceError
+
+        try:
+            value = UIAWrapper(info).legacy_properties().get("Value", "")
+        except NoPatternInterfaceError:
+            return ""
+        return value if isinstance(value, str) else ""
+
     def controls(self, max_controls=200):
         if platform.system() != "Windows":
             raise PerceptionUnavailable("Windows UI Automation is only available on Windows")
@@ -176,7 +187,9 @@ class UIAReader:
                 r = info.rectangle
                 out.append({"control_type": ctype, "name": info.name or "", "enabled": bool(info.enabled),
                             "rect": (r.left, r.top, r.right - r.left, r.bottom - r.top),
-                            "automation_id": info.automation_id or "", "handle": info})
+                            "automation_id": info.automation_id or "", "password": bool(getattr(info, "is_password", False)),
+                            "href_value": self._hyperlink_url(info) if ctype == "Hyperlink" else "",
+                            "handle": info})
                 if len(out) >= max_controls:
                     break
             return out, win.window_text()
@@ -192,7 +205,9 @@ class UIAPerceiver:
         res = self.reader.controls()
         controls, title = res if isinstance(res, tuple) else (res, "")
         els = [Element(f"u{i}", "uia", _UIA_TYPES.get(c["control_type"], c["control_type"].lower()), c["name"],
-                       {"disabled": not c.get("enabled", True)}, tuple(c.get("rect") or ()) or None,
+                       {"disabled": not c.get("enabled", True), "password": bool(c.get("password", False)),
+                        "href_value": c.get("href_value", "")},
+                       tuple(c.get("rect") or ()) or None,
                        desc=c.get("automation_id", ""), handle=c.get("handle")) for i, c in enumerate(controls)]
         return Observation("uia", els, "", title, " ".join(e.name for e in els if e.role == "text")[:3000], time.monotonic())
 

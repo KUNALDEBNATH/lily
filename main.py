@@ -1,4 +1,4 @@
-"""LILI entry point: CLI, voice/text sessions, diagnostics, simulated world, self-test and benchmark.
+"""LILY entry point: CLI, voice/text sessions, diagnostics, simulated world, self-test and benchmark.
 
   python main.py doctor | self-test | benchmark | voice-test | run --mode voice|text
   python main.py export-training-data | train-candidate
@@ -27,8 +27,8 @@ from actions import Executor, SafetyGate, BrowserSession, Verifier, WindowsDeskt
 from agent import Agent  # noqa: E402
 from learning import ModelRegistry, export_training_data, train_candidate  # noqa: E402
 from memory import Memory, norm  # noqa: E402
-from model import (FasterWhisperSTT, Microphone, OllamaLLM, PrintTTS, SapiTTS, ScriptedLLM, SpeechError,  # noqa: E402
-                   VoiceIO, EnergyVAD, decision_schema, FRAME, SAMPLE_RATE)
+from model import (DEFAULT_HF_MODEL, FasterWhisperSTT, HuggingFaceLLM, Microphone, OllamaLLM, PrintTTS, SapiTTS, ScriptedLLM, SraVaaniSTT, SpeechError,  # noqa: E402
+                   VoiceIO, EnergyVAD, decide, decision_schema, FRAME, SAMPLE_RATE)
 from perception import BrowserPerceiver, Element, Observation, Perception, PerceptionUnavailable, UIAPerceiver  # noqa: E402
 
 IS_WINDOWS = platform.system() == "Windows"
@@ -41,9 +41,10 @@ YES = re.compile(r"^\s*(yes|yeah|yep|yup|sure|ok|okay|go ahead|do it|correct|ple
 @dataclass
 class Config:
     home: str
-    model: str = "qwen3:4b"
-    host: str = "http://127.0.0.1:11434"
-    stt_model: str = "base.en"
+    model: str = DEFAULT_HF_MODEL
+    host: str = ""
+    stt_backend: str = "sravaani"
+    stt_model: str = SraVaaniSTT.REPO
     stt_dir: str = ""
     stt_lang: str = "en"
     voice: str = ""
@@ -59,8 +60,9 @@ class Config:
     def from_env(cls):
         e = os.environ.get
         home = e("LILI_HOME") or os.path.join(os.path.expanduser("~"), ".lili")
-        return cls(home=home, model=e("LILI_MODEL", "qwen3:4b"), host=e("LILI_HOST", "http://127.0.0.1:11434"),
-                   stt_model=e("LILI_STT_MODEL", "base.en"), stt_dir=e("LILI_STT_DIR", ""), stt_lang=e("LILI_STT_LANG", "en"),
+        return cls(home=home, model=e("LILI_MODEL", DEFAULT_HF_MODEL), host=e("LILI_HOST", ""),
+                   stt_backend=e("LILI_STT_BACKEND", "sravaani").strip().lower(),
+                   stt_model=e("LILI_STT_MODEL", SraVaaniSTT.REPO), stt_dir=e("LILI_STT_DIR", ""), stt_lang=e("LILI_STT_LANG", "en"),
                    voice=e("LILI_VOICE", ""), rate=int(e("LILI_RATE", "0")), volume=int(e("LILI_VOLUME", "100")),
                    headless=e("LILI_HEADLESS", "0") == "1", channel=e("LILI_BROWSER_CHANNEL", ""),
                    base_hf=e("LILI_BASE_HF", ""), min_train=int(e("LILI_MIN_TRAIN", "200")), max_steps=int(e("LILI_MAX_STEPS", "12")))
@@ -76,6 +78,14 @@ class Config:
     @property
     def data_dir(self):
         return os.path.join(self.home, "training")
+
+
+def build_stt(cfg):
+    if cfg.stt_backend == "sravaani":
+        return SraVaaniSTT(cfg.stt_model, cache_dir=cfg.stt_dir or None)
+    if cfg.stt_backend == "faster-whisper":
+        return FasterWhisperSTT(cfg.stt_model, language=cfg.stt_lang, model_dir=cfg.stt_dir or None)
+    raise SpeechError("LILI_STT_BACKEND must be 'sravaani' or 'faster-whisper'.")
 
 
 # =============================================================== simulated world
@@ -95,9 +105,20 @@ class SimWorld:
         self.fail_once, self.clicks, self.sent, self.typed, self.playing, self.flags = set(), [], [], [], False, set()
 
     def navigate(self, url):
-        self.pages.setdefault(url, {"title": url, "text": "", "elements": []})
+        if url.startswith("https://www.google.com/search?q="):
+            self.pages.setdefault(url, {"title": "Google Search", "text": "Archive moves a message out of the inbox without deleting it.", "elements": []})
+        else:
+            self.pages.setdefault(url, {"title": url, "text": "", "elements": []})
         self.history.append(self.url)
         self.url = url
+
+    def next_video(self):
+        next_url = self.pages.get(self.url, {}).get("next")
+        if not next_url:
+            return False
+        self.navigate(next_url)
+        self.playing = bool(self.pages[self.url].get("video"))
+        return self.playing
 
     def observe(self):
         p = self.pages[self.url]
@@ -156,6 +177,11 @@ class SimPage:
         return SimLocator(self.w, re.search(r'"(.+?)"', sel).group(1))
 
     def evaluate(self, js):
+        if "ytp-next-button" in js:
+            return self.w.next_video()
+        if "v.pause()" in js:
+            self.w.playing = False
+            return bool(self.w.pages[self.w.url].get("video"))
         if "v.play()" in js:
             self.w.playing = bool(self.w.pages[self.w.url].get("video"))
             return self.w.playing
@@ -298,35 +324,31 @@ def check(checks, desc, cond):
 
 
 def sc_voice_learning(workdir):
-    """Unknown concept -> question -> answer -> remembered -> skill learned -> reused with ZERO model calls."""
+    """Uncertain controls are searched, learned at low confidence, acted on, then reused after restart."""
     c, dbp = [], os.path.join(workdir, "lili.db")
     replies = [{"action": "browser_click", "args": {"id": "e2"}, "say": "Archiving it now."},
                {"action": "finish", "say": "Archived the message from Professor Rao.", "expect": {"text_contains": "archived"}}]
     sim = make_sim(replies, db=dbp)
-    mic, stt, tts = ScriptedMic(), FakeSTT(["LILI, archive the message from Professor Rao.",
-                                           "It moves the message out of the inbox without deleting it."]), FakeTTS()
+    mic, stt, tts = ScriptedMic(), FakeSTT(["LILY, archive the message from Professor Rao."]), FakeTTS()
     io = VoiceIO(mic, stt, tts, barge_in=False)
     heard1, r1 = voice_turn(io, sim.agent, mic)
     check(c, "voice: speech detected by VAD and transcribed", heard1 and "archive" in heard1.lower())
-    check(c, "curiosity: asked about the unknown 'Archive' button", r1 and "Archive" in r1 and r1.strip().endswith("?"))
-    check(c, "memory searched first: nothing known yet, nothing acted on", not sim.mem.knows("archive") and not sim.world.clicks)
-    heard2, r2 = voice_turn(io, sim.agent, mic)
+    check(c, "Google search did not interrupt the requested task", "Archived" in r1 and sim.world.url == "https://mail.sim/inbox")
+    check(c, "the requested archive action was performed", "archived" in sim.world.flags and sim.world.clicks == ["Archive"])
+    check(c, "Google search was performed and the original page restored",
+          any(args.get("url", "").startswith("https://www.google.com/search?q=") for _, args, _, _ in sim.executor.log))
     f = sim.mem.get_facts("archive")
-    check(c, "answer stored as USER-CONFIRMED fact", f and f[0]["status"] == "user_confirmed" and "inbox" in f[0]["meaning"])
-    check(c, "task resumed, action executed and outcome VERIFIED", "archived" in sim.world.flags and "Archived" in r2)
-    sk = [s for s in sim.mem.db.execute("SELECT * FROM skills")]
-    check(c, "verified skill learned from the verified success", len(sk) == 1 and sk[0]["status"] == "verified")
-    check(c, "reply was spoken", any("Archived" in s for s in tts.spoken))
+    check(c, "web fact is stored with low confidence instead of being silently trusted", f and f[0]["status"] == "web" and "inbox" in f[0]["meaning"])
     sim.mem.close()
-    mem2 = Memory(dbp)                                                    # simulated restart
-    check(c, "knowledge survives restart", mem2.knows("archive") and mem2.find_skill("archive the message from Professor Rao") is not None)
+    mem2 = Memory(dbp)
+    check(c, "knowledge survives restart", mem2.knows("archive"))
     mem2.close()
-    sim2 = make_sim([], db=dbp)                                            # fresh world; model has NO replies
+    sim2 = make_sim([], db=dbp)
     reply = sim2.agent.handle("archive the message from Professor Rao")
-    check(c, "later task reuses the skill with 0 model calls", sim2.agent.task_log[-1]["model_calls"] == 0 and "archived" in sim2.world.flags)
-    check(c, "no question asked the second time", not reply.strip().endswith("?"))
+    check(c, "a verified skill is reused without asking or calling the model",
+          sim2.agent.task_log[-1]["model_calls"] == 0 and "archived" in sim2.world.flags and not reply.endswith("?"))
     sim2.mem.close()
-    return {"name": "voice -> curiosity -> learning -> reuse", "checks": c}
+    return {"name": "voice -> web search -> action -> reuse", "checks": c}
 
 
 def sc_failure_recovery():
@@ -477,6 +499,61 @@ def cmd_benchmark(cfg, args):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def cmd_model_benchmark(cfg, args):
+    llm = HuggingFaceLLM(cfg.model)
+    ok, msg = llm.available()
+    if not ok:
+        print("Model benchmark unavailable:", msg)
+        return 2
+
+    start = time.perf_counter()
+    try:
+        llm._ensure_loaded()
+    except Exception as e:  # noqa: BLE001 - display the real model-load failure to the user
+        print("Model benchmark could not load the model:", e)
+        return 2
+    load_s = time.perf_counter() - start
+
+    import torch
+    gpu = None
+    if torch.cuda.is_available():
+        free_bytes, total_bytes = torch.cuda.mem_get_info()
+        gpu = {
+            "name": torch.cuda.get_device_name(0),
+            "vram_total_gib": round(total_bytes / 1024**3, 2),
+            "vram_free_gib_after_load": round(free_bytes / 1024**3, 2),
+        }
+
+    messages = [
+        {"role": "system", "content": "Choose one browser action for the user's task. Return exactly one JSON object with fields action and args. Use browser_goto and args.url to open a website."},
+        {"role": "user", "content": "Open WhatsApp Web."},
+    ]
+    schema = decision_schema(TOOLS)
+    runs = []
+    for _ in range(3):
+        start = time.perf_counter()
+        decision, error = decide(llm, messages, schema, retries=0)
+        elapsed = time.perf_counter() - start
+        tokens = llm.last_generation_tokens
+        runs.append({
+            "inference_seconds": round(elapsed, 2),
+            "generated_tokens": tokens,
+            "tokens_per_second": round(tokens / elapsed, 2) if elapsed else 0,
+            "valid_decision": decision is not None,
+            "action": decision.get("action") if decision else None,
+            "error": error,
+        })
+
+    print(json.dumps({
+        "python": sys.executable,
+        "model": cfg.model,
+        "gpu": gpu,
+        "load_seconds": round(load_s, 2),
+        "runs": runs,
+    }, indent=2))
+    return 0 if all(run["valid_decision"] for run in runs) else 1
+
+
 # ================================================================== doctor
 def cmd_doctor(cfg, args):
     rows = []
@@ -485,7 +562,8 @@ def cmd_doctor(cfg, args):
         rows.append((name, status, detail, fix))
 
     v = sys.version_info
-    add("python", "PASS" if v >= (3, 10) else "FAIL", platform.python_version(), "Install Python 3.10+ from python.org")
+    add("python", "PASS" if v >= (3, 10) else "FAIL", f"{platform.python_version()} ({sys.executable})",
+        "Install Python 3.10+ from python.org")
     add("os", "PASS" if IS_WINDOWS else "WARN", platform.platform(), "" if IS_WINDOWS else "Windows features (UIA, SAPI voice, desktop control) need Windows")
     try:
         os.makedirs(cfg.home, exist_ok=True)
@@ -522,8 +600,18 @@ def cmd_doctor(cfg, args):
             add("microphone", "FAIL", str(e), "pip install sounddevice; check mic privacy settings")
     else:
         add("microphone", "FAIL", sd_err, "pip install sounddevice   (on Windows the wheel bundles PortAudio; on Linux install libportaudio2)")
-    stt_ok = has("faster_whisper")
-    add("speech recognition", "PASS" if stt_ok else "FAIL", f"faster-whisper, model {cfg.stt_model} (downloaded on first use, then offline)" if stt_ok else "faster-whisper not installed", "pip install faster-whisper")
+    if cfg.stt_backend == "sravaani":
+        stt_ok = has("torch") and has("transformers")
+        stt_detail = f"SraVaani {cfg.stt_model} via Transformers; gated weights download on first use"
+        stt_fix = "accept/request SraVaani access on Hugging Face, then run `hf auth login`"
+    elif cfg.stt_backend == "faster-whisper":
+        stt_ok = has("faster_whisper")
+        stt_detail = f"Faster-Whisper model {cfg.stt_model} (downloaded on first use)" if stt_ok else "faster-whisper not installed"
+        stt_fix = "pip install faster-whisper"
+    else:
+        stt_ok, stt_detail = False, f"unknown backend {cfg.stt_backend!r}"
+        stt_fix = "set LILI_STT_BACKEND to sravaani or faster-whisper"
+    add("speech recognition", "PASS" if stt_ok else "FAIL", stt_detail, "" if stt_ok else stt_fix)
     tts_ok = False
     if IS_WINDOWS:
         ok, msg = SapiTTS(cfg.voice or None, cfg.rate, cfg.volume).check()
@@ -532,12 +620,40 @@ def cmd_doctor(cfg, args):
     else:
         add("female voice (SAPI)", "WARN", "SAPI voices exist only on Windows; voice mode needs Windows", "")
     # model
-    ok, msg = OllamaLLM(cfg.model, cfg.host).available()
-    add("local model", "PASS" if ok else "WARN", f"{cfg.model} via Ollama" if ok else msg,
-        "" if ok else f"Install Ollama, then: ollama pull {cfg.model}   (without it LILI can still open sites and search YouTube)")
+    ok, msg = HuggingFaceLLM(cfg.model).available()
+    add("local model", "PASS" if ok else "WARN", f"{cfg.model} via Hugging Face" if ok else msg,
+        "" if ok else f"python -m pip install -r requirements.txt ; then set LILI_MODEL to a Hugging Face model ID such as {DEFAULT_HF_MODEL}")
+    torch = None
+    try:
+        import torch
+        import triton
+        import fla
+        cuda_device = torch.cuda.get_device_name(0) if torch.cuda.is_available() else ""
+        kernel_ok = bool(cuda_device)
+        kernel_detail = (f"Flash Linear Attention {fla.__version__}, Triton {triton.__version__} on {cuda_device}"
+                         if kernel_ok else "CUDA is not available")
+    except Exception as e:  # noqa: BLE001 - report the optional optimized backend in doctor output
+        kernel_ok, kernel_detail = False, str(e).splitlines()[0][:150]
+    add("optimized attention", "PASS" if kernel_ok else "WARN", kernel_detail,
+        "" if kernel_ok else "Install the CUDA/Triton/Flash Linear Attention stack described in README Setup")
+    if torch is not None and torch.cuda.is_available() and torch.cuda.get_device_properties(0).total_memory <= 12 * 1024**3:
+        bnb_ok = has("bitsandbytes")
+        add("8-bit inference", "PASS" if bnb_ok else "WARN",
+            "bitsandbytes available" if bnb_ok else "bitsandbytes is needed to avoid CPU offload",
+            "" if bnb_ok else r".\.venv\Scripts\python.exe -m pip install -r requirements.txt")
+    if IS_WINDOWS and not has("causal_conv1d"):
+        fla_conv = has("fla") and torch is not None and torch.cuda.is_available()
+        add("causal_conv1d", "INFO" if fla_conv else "WARN",
+            "using FLA's Triton convolution for Qwen 3.5" if fla_conv else
+            "optional kernel has no official Windows wheel; using the reference convolution",
+            "" if fla_conv else r".\.venv\Scripts\python.exe -m pip install -r requirements.txt")
     # browser
-    browser_ok = False
-    if has("playwright"):
+    if IS_WINDOWS:
+        chrome = WindowsDesktop._find_chrome()
+        add("browser", "PASS" if chrome else "FAIL",
+            "Google Chrome uses its current Windows profile through UI Automation" if chrome else "Google Chrome was not found",
+            "" if chrome else "Install Google Chrome and run `python main.py doctor` again")
+    elif has("playwright"):
         try:
             from playwright.sync_api import sync_playwright
             with sync_playwright() as p:
@@ -546,7 +662,6 @@ def cmd_doctor(cfg, args):
                     kw["channel"] = cfg.channel
                 b = p.chromium.launch(**kw)
                 b.close()
-            browser_ok = True
             add("browser", "PASS", "Chromium launches")
         except Exception as e:  # noqa: BLE001
             add("browser", "FAIL", str(e).splitlines()[0][:150], "python -m playwright install chromium")
@@ -571,7 +686,7 @@ def cmd_doctor(cfg, args):
     except Exception as e:  # noqa: BLE001
         add("OCR (tesseract)", "WARN", str(e).splitlines()[0][:120], "optional: pip install pytesseract pillow ; install Tesseract (UB-Mannheim build) and add to PATH")
     add("OpenCV", "PASS" if has("cv2") else "WARN", "", "optional: pip install opencv-python-headless")
-    miss = [m for m in ("torch", "transformers", "peft") if not has(m)]
+    miss = [m for m in ("peft",) if not has(m)]
     add("training extras", "INFO", "all present" if not miss else f"missing {miss} (only needed for train-candidate)")
 
     icon = {"PASS": "[ ok ]", "WARN": "[warn]", "FAIL": "[FAIL]", "INFO": "[info]"}
@@ -602,14 +717,15 @@ def build_runtime(cfg, say, confirm):
     rt = Runtime()
     mem = Memory(cfg.db)
     registry = ModelRegistry(cfg.registry_path, cfg.model)
-    llm = OllamaLLM(registry.current(), cfg.host)
-    perception = Perception(uia=UIAPerceiver() if IS_WINDOWS else None)
-    try:
-        rt.session = BrowserSession(cfg.headless, os.path.join(cfg.home, "browser"), cfg.channel or None).start()
-        perception.attach_browser(rt.session.page)
-    except PerceptionUnavailable as e:
-        print("Browser unavailable (continuing without it):", e)
+    llm = HuggingFaceLLM(registry.current())
     desktop = WindowsDesktop() if IS_WINDOWS else None
+    perception = Perception(uia=UIAPerceiver() if IS_WINDOWS else None)
+    if not IS_WINDOWS:
+        try:
+            rt.session = BrowserSession(cfg.headless, os.path.join(cfg.home, "browser"), cfg.channel or None).start()
+            perception.attach_browser(rt.session.page)
+        except PerceptionUnavailable as e:
+            print("Browser unavailable (continuing without it):", e)
     executor = Executor(perception, rt.session, desktop, SafetyGate(), confirm, max_actions=25, timeout_s=15)
     rt.agent = Agent(mem, llm, perception, executor, Verifier(perception, rt.session), say=say, max_steps=cfg.max_steps)
     rt.registry, rt.llm = registry, llm
@@ -618,10 +734,11 @@ def build_runtime(cfg, say, confirm):
 
 def cmd_run_text(cfg, args):
     def confirm(prompt):
-        return bool(YES.match(input(f"LILI: {prompt} (yes/no) > ")))
-    rt = build_runtime(cfg, lambda t, block=False: print("LILI:", t), confirm)
+        return bool(YES.match(input(f"LILY: {prompt} (yes/no) > ")))
+    rt = build_runtime(cfg, lambda t, block=False: print("LILY:", t), confirm)
     ok, msg = rt.llm.available()
-    print("LILI: Hi, I'm LILI." + ("" if ok else f" (My language model is unavailable: {msg}. I can still open sites and search YouTube.)"))
+    print("LILY: Python runtime:", sys.executable)
+    print("LILY: Hi, I'm LILY." + ("" if ok else f" (My language model is unavailable: {msg}. I can still open sites and search YouTube.)"))
     print("Type what you need. 'stop' cancels a task (Ctrl+C also stops). 'quit' exits.")
     try:
         while True:
@@ -632,20 +749,20 @@ def cmd_run_text(cfg, args):
             if SHUTDOWN.search(line) and len(line.split()) <= 3:
                 break
             try:
-                print("LILI:", rt.agent.handle(line))
+                print("LILY:", rt.agent.handle(line))
             except KeyboardInterrupt:
                 rt.agent.cancel.set()
-                print("LILI: Stopped.")
+                print("LILY: Stopped.")
     finally:
         rt.close()
     return 0
 
 
 def cmd_run_voice(cfg, args):
-    stt = FasterWhisperSTT(cfg.stt_model, language=cfg.stt_lang, model_dir=cfg.stt_dir or None)
+    stt = build_stt(cfg)
     tts = SapiTTS(cfg.voice or None, cfg.rate, cfg.volume)
     try:
-        print("Loading speech model (first run downloads it once)...")
+        print("Loading SraVaani speech model (first run downloads about 900 MB; Hugging Face access required)...")
         stt.load()
         ok, msg = tts.check()
         if not ok:
@@ -680,6 +797,7 @@ def cmd_run_voice(cfg, args):
             except queue.Empty:
                 continue
             busy.set()
+            outbox.put(("status", "Processing transcription with the local model..."))
             t0 = time.time()
             try:
                 reply = rt.agent.handle(text)
@@ -690,24 +808,25 @@ def cmd_run_voice(cfg, args):
             busy.clear()
         rt.close()
 
-    th = threading.Thread(target=agent_thread, daemon=True)
+    th = threading.Thread(target=agent_thread, daemon=False)
     th.start()
-    io.say("Hi, I'm LILI. Say my name, then what you need. Say 'LILI, stop' to stop a task, or 'goodbye LILI' to quit.")
-    addressed_until = 0.0
-    print("Listening (Ctrl+C to quit). Wake phrase: 'LILI'.")
+    io.say("Hi, I'm LILY. Tell me what you need. Say 'goodbye' to stop listening.")
+    next_mic_warning = time.monotonic() + 10
+    print("Listening (Ctrl+C to quit). Transcribed speech is sent directly to LILY.")
     try:
         while not stop_all.is_set():
             try:
                 kind, text = outbox.get_nowait()
+                if kind == "status":
+                    print("[voice]", text)
+                    continue
                 if kind == "reply" and "speech_end_at" in io.timings:
                     pre = time.time()
-                interrupted = io.say(text, block=True)
+                io.say(text, block=True)
                 if kind == "reply":
                     t = io.timings
                     print(f"[latency] endpoint {t.get('vad_endpoint_s', 0):.2f}s | stt {t.get('stt_s', 0):.2f}s | "
                           f"agent(LLM+tools) {turn.get('agent_s', 0):.2f}s | tts launch {t.get('tts_launch_s', 0) * 1000:.0f}ms")
-                if interrupted:
-                    addressed_until = time.time() + 15                # after barge-in, the next utterance is for LILI
                 if kind == "ask":
                     answers.put(io.listen(max_wait_s=12) or "")
                 continue
@@ -715,11 +834,17 @@ def cmd_run_voice(cfg, args):
                 pass
             heard = io.listen(max_wait_s=0.5)
             if not heard:
+                now = time.monotonic()
+                if now >= next_mic_warning:
+                    if not busy.is_set():
+                        print("[voice] No clear speech detected; check the selected Windows microphone and its input level.")
+                    next_mic_warning = now + 30
                 continue
-            addressed = bool(WAKE.match(heard)) or time.time() < addressed_until
-            if not addressed:
-                continue                                              # not for LILI: discarded, never stored
+            next_mic_warning = time.monotonic() + 10
+            print(f"[transcription] {heard}")
             cmd = strip_wake(heard)
+            if not cmd:
+                continue
             if SHUTDOWN.search(cmd):
                 io.say("Goodbye.")
                 break
@@ -732,13 +857,14 @@ def cmd_run_voice(cfg, args):
             if STOP.match(cmd):
                 io.say("Okay.", block=False)
                 continue
-            print("heard:", heard)
             inbox.put(cmd)
     except KeyboardInterrupt:
         if "rt" in holder:
             holder["rt"].agent.cancel.set()
     finally:
         stop_all.set()
+        if "rt" in holder:
+            holder["rt"].agent.cancel.set()
         tts.stop()
         mic.close()
         th.join(timeout=5)
@@ -754,25 +880,25 @@ def cmd_voice_test(cfg, args):
         print("   ", "ok" if ok else "FAIL", msg)
         if not ok:
             return 2
-        tts.speak("Hello, I'm LILI. Can you hear me?")
+        tts.speak("Hello, I'm LILY. Can you hear me?")
         tts.wait()
     else:
         print("    skipped: SAPI voices need Windows")
-    print("2/4 microphone")
-    try:
-        mic = Microphone().open()
-    except SpeechError as e:
-        print("    FAIL", e)
-        return 2
-    print("3/4 speech recognition (first run downloads the model once)")
-    stt = FasterWhisperSTT(cfg.stt_model, language=cfg.stt_lang, model_dir=cfg.stt_dir or None)
+    print("2/4 speech recognition (SraVaani downloads on first use; Hugging Face access is required)")
+    stt = build_stt(cfg)
     try:
         stt.load()
     except SpeechError as e:
         print("    FAIL", e)
         return 2
+    print("3/4 microphone")
+    try:
+        mic = Microphone().open()
+    except SpeechError as e:
+        print("    FAIL", e)
+        return 2
     io = VoiceIO(mic, stt, tts if IS_WINDOWS else PrintTTS())
-    print("    Say something now (e.g. 'LILI, open YouTube')...")
+    print("    Say something now (e.g. 'LILY, open YouTube')...")
     t0 = time.time()
     text = io.listen(max_wait_s=15)
     if not text:
@@ -780,7 +906,7 @@ def cmd_voice_test(cfg, args):
         return 2
     t = io.timings
     print(f"    heard: {text!r}\n    VAD endpoint wait {t['vad_endpoint_s']:.2f}s, STT {t['stt_s']:.2f}s")
-    print("4/4 speak back + interruption test: talk over LILI to interrupt her")
+    print("4/4 speak back + interruption test: talk over LILY to interrupt her")
     t1 = time.time()
     interrupted = io.say("You said: " + text + ". This sentence is long on purpose so that you can talk over me and I will stop speaking right away.")
     if interrupted:
@@ -804,7 +930,7 @@ def cmd_train(cfg, args):
     mem = Memory(cfg.db)
     reg = ModelRegistry(cfg.registry_path, cfg.model)
     schema = decision_schema(TOOLS)
-    factory = lambda model: (lambda msgs: OllamaLLM(model, cfg.host, timeout=120).chat(msgs, schema))  # noqa: E731
+    factory = lambda model: (lambda msgs: HuggingFaceLLM(model, timeout=120).chat(msgs, schema))  # noqa: E731
     res = train_candidate(mem, reg, cfg.data_dir, {"min_examples": cfg.min_train, "base_hf": cfg.base_hf, "ollama_base": cfg.model}, factory)
     if not res.ran:
         print("Training did NOT run:")
@@ -818,17 +944,19 @@ def cmd_train(cfg, args):
 
 # ================================================================== CLI
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="main.py", description="LILI: a lightweight, voice-to-voice computer-use agent")
+    p = argparse.ArgumentParser(prog="main.py", description="LILY: a lightweight, voice-to-voice computer-use agent")
     sub = p.add_subparsers(dest="cmd", required=True)
     for name, h in [("doctor", "check the environment"), ("self-test", "simulated end-to-end run"),
                     ("benchmark", "deterministic simulated measurements"), ("voice-test", "check mic, speech recognition, voice"),
+                    ("model-benchmark", "measure real local model latency"),
                     ("export-training-data", "export validated training examples"), ("train-candidate", "optional LoRA candidate training")]:
         sub.add_parser(name, help=h)
-    r = sub.add_parser("run", help="start LILI")
+    r = sub.add_parser("run", help="start LILY")
     r.add_argument("--mode", choices=["voice", "text"], default="voice")
     args = p.parse_args(argv)
     cfg = Config.from_env()
-    table = {"doctor": cmd_doctor, "self-test": cmd_self_test, "benchmark": cmd_benchmark, "voice-test": cmd_voice_test,
+    table = {"doctor": cmd_doctor, "self-test": cmd_self_test, "benchmark": cmd_benchmark, "model-benchmark": cmd_model_benchmark,
+             "voice-test": cmd_voice_test,
              "export-training-data": cmd_export, "train-candidate": cmd_train,
              "run": lambda c, a: cmd_run_voice(c, a) if a.mode == "voice" else cmd_run_text(c, a)}
     return table[args.cmd](cfg, args)

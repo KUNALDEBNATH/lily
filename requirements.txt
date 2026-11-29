@@ -2,6 +2,16 @@
 numpy
 playwright
 pytest
+# Local Hugging Face inference (required by the default runtime)
+torch==2.7.1
+transformers
+sentencepiece
+accelerate
+# Optimized linear-attention kernels for the Windows/Python 3.10 CUDA stack
+flash-linear-attention==0.6.0
+triton-windows==3.3.1.post21; sys_platform == "win32" and python_version < "3.11"
+# 8-bit weights keep the default 4B model on 8 GB GPUs instead of offloading layers to CPU.
+bitsandbytes==0.50.2
 # Voice mode
 sounddevice
 faster-whisper
@@ -12,4 +22,5 @@ pyautogui; sys_platform == "win32"
 pillow
 pytesseract
 opencv-python-headless
-# NOT listed on purpose: torch / transformers / peft (only for `train-candidate`; see README section 17)
+# Optional training dependency (only needed for `train-candidate`)
+# peft

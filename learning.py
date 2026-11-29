@@ -1,4 +1,4 @@
-"""LILI learning.
+"""LILY learning.
 
 Level 1  immediate memory   : curiosity questions, answers and corrections are stored at once (no training).
 Level 2  reusable skills    : a skill is created/promoted ONLY from a task whose outcome was verified.
@@ -68,25 +68,29 @@ class Curiosity:
         if facts and u.consequence == "low":
             u.decision = "known"                       # a guess is good enough for harmless controls...
             return u
-        relevant = bool(toks & tokens(instruction))
+        relevant = bool((toks - COMMON_WORDS) & (tokens(instruction) - COMMON_WORDS))
         if relevant_only and not relevant:
             u.decision = "ignore"                      # do not quiz the user about every button
             return u
         if facts:                                      # ...but for consequential ones only the user can confirm it
-            u.hypothesis, u.hypothesis_source = facts[0]["meaning"], "memory"
-        # investigate: tooltip / accessible description, then (optionally) external search
-        if u.hypothesis:
-            pass
+            u.hypothesis, u.hypothesis_source = facts[0]["meaning"], facts[0]["status"]
         elif element.desc:
             u.hypothesis, u.hypothesis_source = element.desc, "interface"
-        elif self.search_fn:
+        should_search = self.search_fn and (
+            not u.hypothesis or (u.consequence == "high" and u.hypothesis_source != "web"))
+        if should_search:
             found = self.search_fn(concept, app)
             if found:
-                u.hypothesis, u.hypothesis_source = found[0], "web"
+                u.hypothesis, u.hypothesis_source = str(found[0]).strip(), "web"
         if u.hypothesis and u.consequence == "low":
             self.mem.add_fact(concept, u.hypothesis, app, source=u.hypothesis_source, confidence=0.6,
                               context=element.ctx[:120], retrieved_at=time.strftime("%Y-%m-%d") if u.hypothesis_source == "web" else None)
             u.decision = "proceed"                     # stored as INFERRED, never user_confirmed
+            return u
+        if u.hypothesis and self.search_fn and u.hypothesis_source == "web":
+            self.mem.add_fact(concept, u.hypothesis, app, source=u.hypothesis_source, confidence=0.6,
+                              context=element.ctx[:120], retrieved_at=time.strftime("%Y-%m-%d") if u.hypothesis_source == "web" else None)
+            u.decision = "proceed"
             return u
         where = f" in {app}" if app else ""
         h = u.hypothesis.strip().rstrip(".")
@@ -174,7 +178,7 @@ def classify_correction(text, known_apps=()):
 
 
 def apply_correction(memory, text, session_notes, known_apps=()):
-    """Store a correction in the right place. Returns (classification, message for LILI to say)."""
+    """Store a correction in the right place. Returns (classification, message for LILY to say)."""
     c = classify_correction(text, known_apps)
     if contains_secret(text):
         return c, "That looks like it contains a password or key, so I won't store it."
@@ -202,6 +206,7 @@ class TaskRecord:
     app: str = ""
     failure: dict = field(default_factory=dict)    # {step, context, reason}
     model_calls: int = 0
+    learn_skill: bool = True
 
 
 def extract_params(instruction):
@@ -252,6 +257,8 @@ class Learner:
             return summary
 
         if rec.outcome == "success" and rec.verified:
+            if not rec.learn_skill:
+                return summary
             if rec.skill_used:
                 s = self.mem.record_skill_run(rec.skill_used, success=True, verified=True)
                 summary.update(skill=rec.skill_used, promoted=bool(s and s["status"] == "verified"))
@@ -270,7 +277,7 @@ class Learner:
 
 # ============================================================ training data (Level 3)
 def system_prompt_for_training(rules):
-    base = "You are LILI, a careful computer-use agent. Reply with one JSON decision."
+    base = "You are LILY, a careful computer-use agent. Reply with one JSON decision."
     return base + (("\nRules from the user:\n- " + "\n- ".join(rules)) if rules else "")
 
 

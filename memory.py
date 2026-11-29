@@ -1,9 +1,10 @@
-"""LILI memory: one SQLite file holding the World Graph and four memory kinds.
+"""LILY memory: one SQLite file holding the World Graph and five memory kinds.
 
-Semantic   (facts)        what LILI knows, with source / confidence / status
+Semantic   (facts)        what LILY knows, with source / confidence / status
 Episodic   (episodes)     what happened, deduplicated by signature
 Procedural (skills)       reusable workflows; only "verified" after an outcome check
 Corrective (corrections)  what the user taught her (never auto-expires)
+Speech     (speech corrections) user-confirmed corrections to repeated ASR errors
 World Graph (nodes/edges) how apps, controls, concepts and actions connect
 
 Rules enforced here (not left to callers):
@@ -82,6 +83,7 @@ class Memory:
             status TEXT DEFAULT 'candidate', updated_at REAL);
         CREATE TABLE IF NOT EXISTS corrections(id INTEGER PRIMARY KEY, ts REAL, text TEXT, scope TEXT,
             app TEXT DEFAULT '', active INTEGER DEFAULT 1, UNIQUE(text,scope,app));
+        CREATE TABLE IF NOT EXISTS speech_corrections(heard TEXT PRIMARY KEY, intended TEXT, ts REAL);
         CREATE TABLE IF NOT EXISTS failures(id INTEGER PRIMARY KEY, sig TEXT UNIQUE, instruction TEXT, step TEXT,
             context TEXT, reason TEXT, count INTEGER DEFAULT 1, last_ts REAL);
         """)
@@ -317,6 +319,29 @@ class Memory:
         self.db.commit()
         return n
 
+    def add_speech_correction(self, heard, intended):
+        heard_key, intended_text = norm(heard), re.sub(r"\s+", " ", (intended or "").strip())
+        if not heard_key or not intended_text or len(heard_key) > 100 or len(intended_text) > 100:
+            raise MemoryError_("speech corrections must contain 1-100 characters on each side")
+        if norm(heard_key) == norm(intended_text):
+            raise MemoryError_("speech correction does not change the recognized phrase")
+        if contains_secret(heard_key) or contains_secret(intended_text):
+            raise MemoryError_("refusing to store text that looks like a secret")
+        self.db.execute(
+            "INSERT INTO speech_corrections(heard,intended,ts) VALUES(?,?,?) "
+            "ON CONFLICT(heard) DO UPDATE SET intended=excluded.intended, ts=excluded.ts",
+            (heard_key, intended_text, time.time()),
+        )
+        self.db.commit()
+
+    def correct_transcript(self, text):
+        corrected = text or ""
+        rows = self.db.execute("SELECT heard,intended FROM speech_corrections ORDER BY length(heard) DESC")
+        for row in rows:
+            pattern = re.compile(rf"(?<!\w){re.escape(row['heard'])}(?!\w)", re.I)
+            corrected = pattern.sub(lambda _: row["intended"], corrected)
+        return corrected
+
     # ------------------------------------------------------------ failures
     def record_failure(self, instruction, step, context, reason):
         s = sig(step, context)
@@ -341,4 +366,5 @@ class Memory:
     # --------------------------------------------------------------- stats
     def stats(self):
         t = lambda name: self.db.execute(f"SELECT COUNT(*) c FROM {name}").fetchone()["c"]
-        return {k: t(k) for k in ("nodes", "edges", "facts", "episodes", "skills", "corrections", "failures")}
+        return {k: t(k) for k in ("nodes", "edges", "facts", "episodes", "skills", "corrections",
+                                  "speech_corrections", "failures")}

@@ -1,4 +1,4 @@
-"""LILI model layer: local LLM adapter, structured-output validation, speech in, speech out.
+"""LILY model layer: local LLM adapter, structured-output validation, speech in, speech out.
 
 Everything here is replaceable behind a tiny interface:
   LLM  : chat(messages, schema=None) -> str
@@ -17,12 +17,15 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import warnings
 from collections import deque
 
 import numpy as np
 
 SAMPLE_RATE = 16000
 FRAME = 512  # 32 ms at 16 kHz
+DEFAULT_HF_MODEL = "Qwen/Qwen3.5-4B"
+LEGACY_HF_FALLBACK = "Qwen/Qwen3-4B-Instruct-2507"
 
 
 class LLMError(Exception):
@@ -31,6 +34,33 @@ class LLMError(Exception):
 
 class SpeechError(Exception):
     """Raised with an actionable message when audio hardware or a speech model is unavailable."""
+
+
+def _install_qwen_fla_convolutions():
+    """Use FLA's Triton convolution kernels for Qwen 3.5 instead of the unavailable Windows extension."""
+    try:
+        from fla.modules.causal_conv1d import causal_conv1d, causal_conv1d_update
+        from transformers.models.qwen3_5 import modeling_qwen3_5
+    except ImportError as e:
+        raise LLMError("Qwen 3.5 CUDA inference requires the project's Flash Linear Attention dependencies.") from e
+
+    def conv1d_fn(hidden_states, weight, bias=None, activation=None, **kwargs):
+        supported = ("cu_seqlens", "cu_seqlens_cpu", "chunk_indices")
+        kernel_kwargs = {key: kwargs[key] for key in supported if key in kwargs}
+        output, _ = causal_conv1d(
+            hidden_states.transpose(1, 2), weight=weight, bias=bias, activation=activation,
+            backend="triton", **kernel_kwargs
+        )
+        return output.transpose(1, 2)
+
+    def conv1d_update(hidden_states, conv_state, weight, bias=None, activation=None):
+        output, _ = causal_conv1d_update(
+            hidden_states.transpose(1, 2), cache=conv_state, weight=weight, bias=bias, activation=activation
+        )
+        return output.transpose(1, 2)
+
+    modeling_qwen3_5.causal_conv1d_fn = conv1d_fn
+    modeling_qwen3_5.causal_conv1d_update = conv1d_update
 
 
 # --------------------------------------------------------------- validation
@@ -110,36 +140,137 @@ def decision_schema(tool_names):
 
 
 # --------------------------------------------------------------------- LLM
-class OllamaLLM:
-    """Talks to a local Ollama server over plain HTTP (no extra Python dependencies)."""
+class ModelManager:
+    """Minimal runtime manager for direct Hugging Face inference. It keeps a small model cache and unloads
+    idle models to keep memory pressure under control on 8 GB GPUs and CPU fallback. The goal is to support
+    Qwen 3.5/3.4B models without requiring Ollama or an external service."""
 
-    def __init__(self, model="qwen3:4b", host="http://127.0.0.1:11434", timeout=60):
-        self.model, self.host, self.timeout = model, host.rstrip("/"), timeout
+    def __init__(self, default_model=DEFAULT_HF_MODEL, max_loaded=1):
+        self.default_model = default_model
+        self.max_loaded = max_loaded
+        self.loaded = {}
+        self.lock = threading.RLock()
+
+    def load(self, model_name=None, quantized=False, device_map=None):
+        model_name = model_name or self.default_model
+        with self.lock:
+            if model_name in self.loaded:
+                return self.loaded[model_name]
+            try:
+                import torch
+                from transformers import AutoModelForCausalLM, AutoTokenizer
+            except ImportError as e:  # pragma: no cover - exercised by the explicit diagnostic path
+                raise LLMError("Hugging Face runtime dependencies are missing. Fix: python -m pip install -r requirements.txt") from e
+
+            if self.max_loaded and len(self.loaded) >= self.max_loaded and self.loaded:
+                for old_name in list(self.loaded):
+                    self.loaded.pop(old_name, None)
+                    break
+
+            has_cuda = torch.cuda.is_available()
+            gpu_memory = torch.cuda.get_device_properties(0).total_memory if has_cuda else 0
+            use_8bit = has_cuda and gpu_memory <= 12 * 1024**3
+            dtype = (torch.float16 if use_8bit else
+                     torch.bfloat16 if has_cuda and torch.cuda.is_bf16_supported() else
+                     torch.float16 if has_cuda else torch.float32)
+            kwargs = {"dtype": dtype}
+            if has_cuda:
+                kwargs["device_map"] = device_map or "auto"
+                if model_name.lower().startswith("qwen/qwen3.5"):
+                    _install_qwen_fla_convolutions()
+                if use_8bit:
+                    try:
+                        import bitsandbytes  # noqa: F401
+                        from transformers import BitsAndBytesConfig
+                    except (ImportError, OSError) as e:
+                        raise LLMError(
+                            "This GPU needs 8-bit model loading to avoid slow CPU offload. "
+                            "Install bitsandbytes with the project requirements."
+                        ) from e
+                    kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+            token = AutoTokenizer.from_pretrained(model_name)
+            model = AutoModelForCausalLM.from_pretrained(model_name, **kwargs)
+            model.train(False)
+            self.loaded[model_name] = (model, token)
+            return self.loaded[model_name]
+
+    def unload(self, model_name=None):
+        model_name = model_name or self.default_model
+        with self.lock:
+            self.loaded.pop(model_name, None)
+
+
+class HuggingFaceLLM:
+    """Direct Hugging Face model adapter using Transformers. This is the primary backend for local inference."""
+
+    def __init__(self, model=DEFAULT_HF_MODEL, timeout=120, manager=None):
+        self.model = model or DEFAULT_HF_MODEL
+        self.timeout = timeout
+        self.manager = manager or ModelManager(default_model=self.model)
+        self.loaded = None
+        self.last_generation_tokens = 0
 
     def available(self):
         try:
-            with urllib.request.urlopen(self.host + "/api/tags", timeout=3) as r:
-                names = [m["name"] for m in json.load(r).get("models", [])]
-        except Exception as e:  # noqa: BLE001 - report the reason, never hide it
-            return False, f"Ollama not reachable at {self.host}: {e}"
-        if not any(n == self.model or n.split(":")[0] == self.model for n in names):
-            return False, f"model {self.model!r} not installed (installed: {names or 'none'}). Run: ollama pull {self.model}"
+            import transformers  # noqa: F401
+            import torch  # noqa: F401
+        except Exception as e:  # noqa: BLE001
+            return False, f"HF runtime unavailable: {e}. Fix: python -m pip install -r requirements.txt"
         return True, "ok"
 
+    def _ensure_loaded(self):
+        if self.loaded is not None:
+            return self.loaded
+        self.loaded = self.manager.load(self.model)
+        return self.loaded
+
+    def _prompt(self, messages, tokenizer, schema=None):
+        template_kwargs = {}
+        chat_template = tokenizer.chat_template
+        if schema is not None and isinstance(chat_template, str) and "enable_thinking" in chat_template:
+            template_kwargs["enable_thinking"] = False
+        return tokenizer.apply_chat_template(
+            messages, tokenize=True, add_generation_prompt=True,
+            return_tensors="pt", return_dict=True, **template_kwargs
+        )
+
     def chat(self, messages, schema=None):
-        body = {"model": self.model, "messages": messages, "stream": False,
-                "options": {"temperature": 0, "num_ctx": 4096}}
-        if schema:
-            body["format"] = schema
-        if self.model.startswith("qwen3"):
-            body["think"] = False
-        req = urllib.request.Request(self.host + "/api/chat", json.dumps(body).encode(),
-                                     {"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                return json.load(r)["message"]["content"]
-        except (urllib.error.URLError, TimeoutError, KeyError, json.JSONDecodeError, OSError) as e:
+            import torch
+            model, tokenizer = self._ensure_loaded()
+            self.last_generation_tokens = 0
+            inputs = self._prompt(messages, tokenizer, schema)
+            input_device = model.get_input_embeddings().weight.device
+            inputs = {key: value.to(input_device) for key, value in inputs.items()}
+            prompt_length = inputs["input_ids"].shape[-1]
+            generation_kwargs = {"max_new_tokens": 256, "do_sample": False, "use_cache": True}
+            if tokenizer.eos_token_id is not None:
+                generation_kwargs["eos_token_id"] = tokenizer.eos_token_id
+            if tokenizer.pad_token_id is not None:
+                generation_kwargs["pad_token_id"] = tokenizer.pad_token_id
+            elif tokenizer.eos_token_id is not None:
+                generation_kwargs["pad_token_id"] = tokenizer.eos_token_id
+            with torch.inference_mode():
+                output = model.generate(**inputs, **generation_kwargs)
+            if output is None or output.shape[-1] <= prompt_length:
+                raise LLMError("empty model reply")
+            self.last_generation_tokens = output.shape[-1] - prompt_length
+            return tokenizer.decode(output[0, prompt_length:], skip_special_tokens=True).strip()
+        except Exception as e:  # noqa: BLE001
             raise LLMError(f"local model call failed: {e}") from e
+
+
+class OllamaLLM:
+    """Backward-compatible shim. Ollama support is intentionally deprecated in favor of direct Hugging Face inference."""
+
+    def __init__(self, model="qwen3:4b", host="http://127.0.0.1:11434", timeout=60):
+        self.model, self.host, self.timeout = model, host.rstrip("/") if host else "", timeout
+
+    def available(self):
+        return False, "Ollama is deprecated; use HuggingFaceLLM with a direct Hugging Face model ID such as Qwen/Qwen3.5-4B."
+
+    def chat(self, messages, schema=None):
+        raise LLMError("Ollama support has been removed; please switch to HuggingFaceLLM.")
 
 
 class ScriptedLLM:
@@ -190,9 +321,8 @@ class EnergyVAD:
     """Pure-numpy voice activity detector with an adaptive noise floor.
     (Chosen over silero-vad, which would pull in torch, to keep installation light.)
     feed(frame) -> None | 'start' | 'end' | 'noise'; audio() returns the captured utterance."""
-
     def __init__(self, start_frames=3, end_silence_s=0.7, min_speech_s=0.25, preroll_s=0.3,
-                 mult=3.0, min_rms=0.008, max_s=20.0, frame=FRAME, sr=SAMPLE_RATE):
+                 mult=3.0, min_rms=0.0005, max_s=20.0, frame=FRAME, sr=SAMPLE_RATE):
         self.fs = frame / sr
         self.start_frames, self.end_frames = start_frames, int(end_silence_s / self.fs)
         self.min_frames, self.max_frames = int(min_speech_s / self.fs), int(max_s / self.fs)
@@ -284,6 +414,82 @@ class Microphone:
             self.stream.stop()
             self.stream.close()
             self.stream = None
+
+
+class SraVaaniSTT:
+    """Local audio-only SraVaani recognizer, loaded from its gated Hugging Face checkpoint."""
+
+    REPO = "ARTPARK-IISc/SraVaani-1.0"
+    REVISION = "a7254684e699e464fb70d10ad301e28fa0330cad"
+    ACCESS_URL = "https://huggingface.co/ARTPARK-IISc/SraVaani-1.0"
+
+    def __init__(self, model_id=REPO, cache_dir=None):
+        self.model_id, self.cache_dir = model_id, cache_dir
+        self.model = self.device = None
+
+    def load(self):
+        if self.model is not None:
+            return self
+        try:
+            import torch
+            from transformers import AutoModel
+            from huggingface_hub import get_token, snapshot_download
+        except ImportError as e:
+            raise SpeechError("SraVaani requires torch, transformers, and huggingface_hub. Install the project requirements first.") from e
+
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        dtype = torch.float16 if self.device == "cuda" else torch.float32
+        token = os.environ.get("HF_TOKEN") or get_token()
+        try:
+            snapshot_path = snapshot_download(
+                repo_id=self.model_id,
+                revision=self.REVISION,
+                token=token,
+                cache_dir=self.cache_dir,
+            )
+        except Exception as e:  # noqa: BLE001 - Hub authentication and network errors vary
+            response = getattr(e, "response", None)
+            status = getattr(response, "status_code", getattr(e, "status_code", None))
+            gated = status in (401, 403) or type(e).__name__ == "GatedRepoError" or "gated" in str(e).lower()
+            guidance = (f" Accept/request access at {self.ACCESS_URL} and authenticate with "
+                        "`\\.venv\\Scripts\\hf.exe auth login` (or set HF_TOKEN)."
+                        if gated else " Check network connectivity and the Hugging Face cache.")
+            raise SpeechError(f"Could not download SraVaani checkpoint {self.model_id!r}: {e}.{guidance}") from e
+        try:
+            load_options = {"trust_remote_code": True, "local_files_only": True}
+            model = AutoModel.from_pretrained(snapshot_path, **load_options)
+            if dtype == torch.float16:
+                model = model.half()
+            self.model = model.to(self.device)
+            self.model.train(False)
+        except Exception as e:  # noqa: BLE001 - Hub, gated-access, and model-loading errors vary
+            raise SpeechError(
+                f"Could not initialize SraVaani from the downloaded snapshot at {snapshot_path!r}: {e}"
+            ) from e
+        return self
+
+    def transcribe(self, audio):
+        if audio is None or len(audio) < SAMPLE_RATE * 0.2:
+            return ""
+        self.load()
+        try:
+            import torch
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "once",
+                    message=r"RNN module weights are not part of a single contiguous chunk of memory",
+                    category=UserWarning,
+                )
+                with torch.inference_mode():
+                    hypotheses = self.model.transcribe([audio], batch_size=1, return_hypotheses=True)
+        except Exception as e:  # noqa: BLE001 - custom model and processor errors vary
+            raise SpeechError(f"SraVaani transcription failed: {e}") from e
+        if not hypotheses:
+            raise SpeechError("SraVaani returned no transcript for the recorded audio.")
+        text = getattr(hypotheses[0], "text", None)
+        if not isinstance(text, str):
+            raise SpeechError("SraVaani returned an invalid transcript for the recorded audio.")
+        return text.strip()
 
 
 class FasterWhisperSTT:
@@ -414,7 +620,7 @@ class PrintTTS:
         return True, "text-only output"
 
     def speak(self, text):
-        self.out("LILI: " + text)
+        self.out("LILY: " + text)
 
     def is_speaking(self):
         return False
@@ -478,7 +684,7 @@ class VoiceIO:
                     continue                                                       # unclear: keep listening
                 if self.is_echo(text):
                     vad.reset()
-                    continue                                                       # LILI heard herself
+                    continue                                                       # LILY heard herself
                 return text
             if ev == "noise":
                 vad.reset()

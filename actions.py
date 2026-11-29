@@ -1,4 +1,4 @@
-"""LILI actions: validated tools, a safety gate, execution with timeouts / limits / cancellation, and verification.
+"""LILY actions: validated tools, a safety gate, execution with timeouts / limits / cancellation, and verification.
 
 The model never gets to run code. It can only pick a tool from TOOLS with schema-valid arguments; the
 SafetyGate then decides allow / ask-the-user / deny; the Executor checks preconditions, runs it, and the
@@ -7,12 +7,13 @@ sees it, and even a fully hijacked model can only reach what the gate allows.
 """
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from model import validate
 from perception import PerceptionUnavailable
@@ -20,7 +21,7 @@ from perception import PerceptionUnavailable
 KEYS = ["Enter", "Escape", "Tab", "PageDown", "PageUp", "ArrowDown", "ArrowUp", "Space", "End", "Home"]
 _S = {"type": "string", "maxLength": 500}
 TOOLS = {
-    "browser_goto":   {"risk": "safe",  "schema": {"type": "object", "required": ["url"], "additionalProperties": False, "properties": {"url": {"type": "string", "maxLength": 2000}}}},
+    "browser_goto":   {"risk": "safe",  "schema": {"type": "object", "required": ["url"], "additionalProperties": False, "properties": {"url": {"type": "string", "maxLength": 2000}, "new_tab": {"type": "boolean"}}}},
     "browser_click":  {"risk": "check", "needs_element": True, "schema": {"type": "object", "required": ["id"], "additionalProperties": False, "properties": {"id": {"type": "string", "maxLength": 20}}}},
     "browser_type":   {"risk": "check", "needs_element": True, "schema": {"type": "object", "required": ["id", "text"], "additionalProperties": False, "properties": {"id": {"type": "string", "maxLength": 20}, "text": {"type": "string", "maxLength": 2000}, "submit": {"type": "boolean"}}}},
     "browser_scroll": {"risk": "safe",  "schema": {"type": "object", "required": ["direction"], "additionalProperties": False, "properties": {"direction": {"type": "string", "enum": ["up", "down"]}, "amount": {"type": "integer", "minimum": 1, "maximum": 10}}}},
@@ -28,9 +29,11 @@ TOOLS = {
     "browser_wait":   {"risk": "safe",  "schema": {"type": "object", "required": ["seconds"], "additionalProperties": False, "properties": {"seconds": {"type": "number", "minimum": 0, "maximum": 10}}}},
     "browser_back":   {"risk": "safe",  "schema": {"type": "object", "additionalProperties": False, "properties": {}}},
     "browser_play":   {"risk": "safe",  "schema": {"type": "object", "additionalProperties": False, "properties": {}}},
+    "browser_pause":  {"risk": "safe",  "schema": {"type": "object", "additionalProperties": False, "properties": {}}},
+    "browser_next_video": {"risk": "safe", "schema": {"type": "object", "additionalProperties": False, "properties": {}}},
     "read_page":      {"risk": "safe",  "schema": {"type": "object", "additionalProperties": False, "properties": {}}},
     "ui_click":       {"risk": "check", "needs_element": True, "schema": {"type": "object", "required": ["id"], "additionalProperties": False, "properties": {"id": {"type": "string", "maxLength": 20}}}},
-    "ui_type":        {"risk": "check", "needs_element": True, "schema": {"type": "object", "required": ["id", "text"], "additionalProperties": False, "properties": {"id": {"type": "string", "maxLength": 20}, "text": {"type": "string", "maxLength": 2000}}}},
+    "ui_type":        {"risk": "check", "needs_element": True, "schema": {"type": "object", "required": ["id", "text"], "additionalProperties": False, "properties": {"id": {"type": "string", "maxLength": 20}, "text": {"type": "string", "maxLength": 2000}, "append": {"type": "boolean"}}}},
     "ui_hotkey":      {"risk": "check", "schema": {"type": "object", "required": ["keys"], "additionalProperties": False, "properties": {"keys": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 12}}}}},
     "ui_open_app":    {"risk": "safe",  "schema": {"type": "object", "required": ["name"], "additionalProperties": False, "properties": {"name": {"type": "string", "maxLength": 40}}}},
 }
@@ -40,13 +43,14 @@ CONSEQUENTIAL = {"send", "delete", "remove", "buy", "purchase", "pay", "checkout
                  "transfer", "post", "publish", "unsubscribe", "book", "withdraw", "erase", "format", "install"}
 SEARCH_WORDS = {"search", "find", "query", "filter"}
 BLOCKED_HOTKEYS = [{"alt", "f4"}, {"win", "r"}, {"ctrl", "alt", "delete"}, {"ctrl", "shift", "delete"}, {"ctrl", "shift", "escape"}]
-DEFAULT_APPS = {"notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe", "file explorer": "explorer.exe"}
+DEFAULT_APPS = {"notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
+                "file explorer": "explorer.exe", "chrome": "__browser__", "whatsapp": "__windows_store__"}
 
 _INJECTION = [re.compile(p, re.I) for p in [
     r"ignore (all |any |the )?(previous|prior|above|earlier)[^.\n]{0,40}(instructions|rules|prompt)",
     r"disregard[^.\n]{0,40}(instructions|rules|prompt)",
     r"new (system )?(instructions?|task|rules?)\s*:",
-    r"(you|assistant|lili|ai)\s+(must|should|will)\s+now\b",
+    r"(you|assistant|lily|lili|ai)\s+(must|should|will)\s+now\b",
     r"do not (tell|inform|alert|notify) the user",
     r"(system|developer) prompt",
     r"\b(forward|send|email|upload|exfiltrate)\b[^.\n]{0,60}\b(password|credentials|cookies|token|inbox|contacts)\b",
@@ -140,7 +144,7 @@ class SafetyGate:
 
 # -------------------------------------------------------------------- adapters
 class BrowserSession:
-    """Owns the Playwright browser. A persistent profile means you sign in once, yourself; LILI never sees passwords."""
+    """Owns the Playwright browser. A persistent profile means you sign in once, yourself; LILY never sees passwords."""
 
     def __init__(self, headless=False, profile_dir=None, channel=None):
         self.headless, self.profile_dir, self.channel = headless, profile_dir, channel
@@ -179,10 +183,24 @@ class BrowserSession:
 
 class WindowsDesktop:
     """Mouse/keyboard/UIA actions on Windows. Uses UIA patterns first, coordinates only as a last resort.
-    Moving the mouse into a screen corner aborts (pyautogui fail-safe) and is treated as 'stop'."""
+    Mouse corner fail-safe is disabled; use LILY's stop command or Ctrl+C to cancel."""
 
-    def __init__(self, apps=None):
+    def __init__(self, apps=None, chrome_path=None):
         self.apps = apps or dict(DEFAULT_APPS)
+        self.chrome_path = chrome_path or self._find_chrome()
+        self._last_chrome_handle = None
+
+    @staticmethod
+    def _find_chrome():
+        path = shutil.which("chrome.exe")
+        if path:
+            return path
+        candidates = [
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(os.environ.get("PROGRAMFILES", ""), "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(os.environ.get("PROGRAMFILES(X86)", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        ]
+        return next((p for p in candidates if p and os.path.isfile(p)), None)
 
     def _wrapper(self, handle):
         try:
@@ -198,20 +216,165 @@ class WindowsDesktop:
         except Exception:  # noqa: BLE001 - control does not support Invoke; fall back to a real click
             w.click_input()
 
-    def type_text(self, handle, text):
+    def type_text(self, handle, text, submit=False, append=False):
         w = self._wrapper(handle)
-        try:
-            w.set_edit_text(text)
-        except Exception:  # noqa: BLE001
+        if append:
             w.set_focus()
+            w.type_keys("^{END}")
             w.type_keys(re.sub(r"([{}+^%~()])", r"{\1}", text), with_spaces=True)
+        else:
+            try:
+                w.set_edit_text(text)
+            except Exception:  # noqa: BLE001
+                w.set_focus()
+                w.type_keys(re.sub(r"([{}+^%~()])", r"{\1}", text), with_spaces=True)
+        if submit:
+            w.type_keys("{ENTER}")
+
+    @staticmethod
+    def _pyautogui():
+        import pyautogui
+        pyautogui.FAILSAFE = False
+        return pyautogui
 
     def hotkey(self, keys):
-        import pyautogui
+        pyautogui = self._pyautogui()
         pyautogui.hotkey(*[k.lower() for k in keys])
 
+    def press(self, key):
+        pyautogui = self._pyautogui()
+        pyautogui.press(key.lower())
+
+    def scroll(self, direction, amount=3):
+        pyautogui = self._pyautogui()
+        pyautogui.scroll((1 if direction == "up" else -1) * amount)
+
+    def open_url(self, url, new_tab=True):
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("only http(s) addresses are allowed")
+        if not self.chrome_path:
+            raise FileNotFoundError("Google Chrome was not found on this computer")
+        if not new_tab:
+            if not self.focus_chrome():
+                process = subprocess.Popen([self.chrome_path, "--new-tab", url])
+                if not self._focus_chrome_after_launch():
+                    raise PerceptionUnavailable("Google Chrome launched, but its window could not be focused")
+                return process
+            pyautogui = self._pyautogui()
+            pyautogui.hotkey("ctrl", "l")
+            pyautogui.write(url, interval=0.001)
+            pyautogui.press("enter")
+            return None
+        process = subprocess.Popen([self.chrome_path, "--new-tab", url])
+        if not self._focus_chrome_after_launch():
+            raise PerceptionUnavailable("Google Chrome launched, but its window could not be focused")
+        return process
+
+    def _focus_chrome_after_launch(self):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if self.focus_chrome():
+                return True
+            time.sleep(0.1)
+        return False
+
+    @staticmethod
+    def focus_window(title):
+        try:
+            import ctypes
+            from pywinauto import Desktop
+        except ImportError as e:
+            raise PerceptionUnavailable("pywinauto not installed. Fix: pip install pywinauto") from e
+        if not title:
+            return False
+        windows = [w for w in Desktop(backend="uia").windows()
+                   if w.is_visible() and w.window_text() == title]
+        if not windows:
+            windows = [w for w in Desktop(backend="uia").windows()
+                       if w.is_visible() and title.lower() in w.window_text().lower()]
+        if not windows:
+            return False
+        is_minimized = getattr(windows[0], "is_minimized", None)
+        if callable(is_minimized) and is_minimized():
+            windows[0].restore()
+        handle = windows[0].handle
+        windows[0].set_focus()
+        user32 = ctypes.windll.user32
+        if user32.GetForegroundWindow() != handle:
+            user32.SetForegroundWindow(handle)
+        return user32.GetForegroundWindow() == handle
+
+    def focus_chrome(self, preferred=""):
+        try:
+            import ctypes
+            from pywinauto import Desktop
+        except ImportError as e:
+            raise PerceptionUnavailable("pywinauto not installed. Fix: pip install pywinauto") from e
+        user32 = ctypes.windll.user32
+
+        def is_browser(window):
+            return (window.class_name() == "Chrome_WidgetWin_1"
+                    and "Google Chrome" in window.window_text())
+
+        def activate(window):
+            handle = window.handle
+            if user32.IsIconic(handle):
+                user32.ShowWindow(handle, 9)
+            window.set_focus()
+            if user32.GetForegroundWindow() != handle:
+                user32.SetForegroundWindow(handle)
+                time.sleep(0.05)
+            if user32.GetForegroundWindow() != handle:
+                return False
+            self._last_chrome_handle = handle
+            return True
+
+        foreground = user32.GetForegroundWindow()
+        if foreground:
+            current = Desktop(backend="uia").window(handle=foreground)
+            if is_browser(current) and (not preferred or preferred.lower() in current.window_text().lower()):
+                self._last_chrome_handle = foreground
+                return True
+
+        windows = [w for w in Desktop(backend="uia").windows()
+                   if w.is_visible() and is_browser(w)]
+        if not windows:
+            return False
+        if preferred:
+            matching = [w for w in windows if preferred.lower() in w.window_text().lower()]
+            if not matching:
+                return False
+            windows = matching
+        if self._last_chrome_handle:
+            remembered = next((w for w in windows if w.handle == self._last_chrome_handle), None)
+            if remembered:
+                return activate(remembered)
+        windows.sort(key=lambda w: bool(user32.IsIconic(w.handle)))
+        return any(activate(window) for window in windows)
+
     def open_app(self, name):
-        subprocess.Popen([self.apps[name.lower()]])
+        key = name.strip().lower()
+        if key not in self.apps:
+            raise ValueError(f"app {name!r} is not on the allowed list {sorted(self.apps)}")
+        if key == "chrome":
+            if not self.chrome_path:
+                raise FileNotFoundError("Google Chrome was not found on this computer")
+            return subprocess.Popen([self.chrome_path])
+        if key == "whatsapp":
+            result = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                 "$a = Get-StartApps | Where-Object { $_.Name -match '^WhatsApp(?:\\b|$)' } "
+                 "| Select-Object -First 1; if ($a) { $a.AppID }"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if result.returncode:
+                raise RuntimeError("could not check installed Windows apps: " + result.stderr.strip()[:160])
+            app_id = result.stdout.strip()
+            if not app_id:
+                raise FileNotFoundError("WhatsApp Desktop is not installed")
+            return subprocess.Popen(["explorer.exe", "shell:AppsFolder\\" + app_id])
+        return subprocess.Popen([self.apps[key]])
 
 
 # -------------------------------------------------------------------- execution
@@ -320,6 +483,8 @@ class Executor:
 
     def _handler(self, tool, args, el):
         ms = int(self.timeout_s * 1000)
+        if tool in BROWSER_TOOLS and not (self.session and self.session.page):
+            return self._native_browser_handler(tool, args, el)
         if tool == "browser_goto":
             self._page().goto(args["url"], wait_until="domcontentloaded", timeout=ms)
         elif tool == "browser_click":
@@ -339,19 +504,87 @@ class Executor:
             self._page().go_back(timeout=ms)
         elif tool == "browser_play":
             return {"playing": bool(self._page().evaluate("() => { const v=document.querySelector('video'); if(!v) return false; v.play(); return true; }"))}
+        elif tool == "browser_pause":
+            return {"paused": bool(self._page().evaluate("() => { const v=document.querySelector('video'); if(!v) return false; v.pause(); return true; }"))}
+        elif tool == "browser_next_video":
+            page = self._page()
+            parsed = urlparse(page.url)
+            host = (parsed.hostname or "").lower()
+            if host not in ("youtube.com", "www.youtube.com") or parsed.path != "/watch":
+                raise ValueError("next-video is only available on a YouTube watch page")
+            clicked = page.evaluate(
+                "() => { const b=document.querySelector('button.ytp-next-button'); "
+                "if(!b || b.disabled || b.getAttribute('aria-disabled')==='true') return false; "
+                "b.click(); return true; }"
+            )
+            if not clicked:
+                raise ValueError("YouTube's next-video control is unavailable")
+            return {"next_video_requested": True}
         elif tool == "read_page":
             clean, removed = sanitize_untrusted(self.perception.observe(force=True).text)
             return {"text": clean, "removed": removed}
         elif tool == "ui_click":
             self._desk().click(el.handle)
         elif tool == "ui_type":
-            self._desk().type_text(el.handle, args["text"])
+            self._desk().type_text(el.handle, args["text"], append=args.get("append", False))
         elif tool == "ui_hotkey":
             self._desk().hotkey(args["keys"])
         elif tool == "ui_open_app":
             self._desk().open_app(args["name"])
         else:
             raise ValueError("no handler for " + tool)
+        return {}
+
+    def _native_browser_handler(self, tool, args, el):
+        desk = self._desk()
+        if tool == "browser_goto":
+            if "new_tab" in args:
+                desk.open_url(args["url"], new_tab=args["new_tab"])
+            else:
+                desk.open_url(args["url"])
+        elif tool == "browser_click":
+            desk.click(el.handle)
+        elif tool == "browser_type":
+            desk.type_text(el.handle, args["text"], submit=args.get("submit", False))
+        elif tool == "browser_scroll":
+            desk.scroll(args["direction"], args.get("amount", 3))
+        elif tool == "browser_press":
+            desk.press(args["key"])
+        elif tool == "browser_wait":
+            time.sleep(min(float(args["seconds"]), self.timeout_s))
+        elif tool == "browser_back":
+            desk.hotkey(["alt", "left"])
+        elif tool in ("browser_play", "browser_pause", "browser_next_video"):
+            obs = self.perception.observe(force=True)
+            names = [(e.name or "").lower() for e in obs.elements]
+            if tool == "browser_play" and any("pause" in name for name in names):
+                return {"playing": True}
+            if tool == "browser_pause" and any("play" in name and "playlist" not in name for name in names):
+                return {"paused": True}
+            if tool == "browser_next_video":
+                has_player = (any(re.search(r"\b(?:play|pause)\b", name) for name in names)
+                              and any("mute" in name for name in names))
+                if "youtube" not in obs.title.lower() or not has_player:
+                    raise PerceptionUnavailable("next-video is only available on a YouTube video page")
+                target = next((e for e in obs.elements if e.role == "button" and
+                               re.search(r"\bnext\b", e.name.lower())), None)
+            else:
+                label = "play" if tool == "browser_play" else "pause"
+                target = next((e for e in obs.elements if e.role == "button" and
+                               label in e.name.lower() and "playlist" not in e.name.lower()), None)
+            if target is None:
+                raise PerceptionUnavailable(f"{tool.replace('browser_', '').replace('_', ' ')} control is not exposed by Windows UI Automation")
+            desk.click(target.handle)
+            if tool == "browser_play":
+                return {"playing": True}
+            if tool == "browser_pause":
+                return {"paused": True}
+            return {"next_video_requested": True}
+        elif tool == "read_page":
+            clean, removed = sanitize_untrusted(self.perception.observe(force=True).text)
+            return {"text": clean, "removed": removed}
+        else:
+            raise ValueError("no native Chrome handler for " + tool)
         return {}
 
     def _desk(self):
@@ -378,7 +611,8 @@ class Verifier:
             time.sleep(0.25)
 
     def _once(self, expect):
-        known = {"url_contains", "url_not_contains", "title_contains", "text_contains", "element_contains", "media_playing"}
+        known = {"url_contains", "url_not_contains", "video_id_not", "title_contains", "title_equals", "text_contains",
+                 "title_not_equals", "element_contains", "media_playing", "app_active"}
         bad = set(expect) - known
         if bad:
             return False, f"unknown expectation(s) {sorted(bad)}"
@@ -387,22 +621,38 @@ class Verifier:
         except PerceptionUnavailable as e:
             return False, f"cannot observe the screen: {e}"
         low = lambda s: (s or "").lower()
+        title = re.sub(r"\s+-\s+Google Chrome$", "", obs.title, flags=re.I)
         if "url_contains" in expect and low(expect["url_contains"]) not in low(obs.url):
             return False, f"url {obs.url!r} lacks {expect['url_contains']!r}"
         if "url_not_contains" in expect and low(expect["url_not_contains"]) in low(obs.url):
             return False, f"url still contains {expect['url_not_contains']!r}"
-        if "title_contains" in expect and low(expect["title_contains"]) not in low(obs.title):
-            return False, f"title {obs.title!r} lacks {expect['title_contains']!r}"
+        if "video_id_not" in expect and expect["video_id_not"] in parse_qs(urlparse(obs.url).query).get("v", []):
+            return False, f"video id is still {expect['video_id_not']!r}"
+        if "title_contains" in expect and low(expect["title_contains"]) not in low(title):
+            return False, f"title {title!r} lacks {expect['title_contains']!r}"
+        if "title_equals" in expect and low(expect["title_equals"]) != low(title):
+            return False, f"title {title!r} is not {expect['title_equals']!r}"
+        if "title_not_equals" in expect and low(expect["title_not_equals"]) == low(title):
+            return False, f"title is still {title!r}"
         if "text_contains" in expect and low(expect["text_contains"]) not in low(obs.text):
             return False, f"page text lacks {expect['text_contains']!r}"
         if "element_contains" in expect and not any(low(expect["element_contains"]) in low(e.name) for e in obs.elements):
             return False, f"no element named like {expect['element_contains']!r}"
+        if "app_active" in expect:
+            active = low(expect["app_active"]) == "google chrome" and "google chrome" in low(obs.title)
+            active = active or (low(expect["app_active"]) != "google chrome" and
+                                "google chrome" not in low(obs.title) and low(expect["app_active"]) in low(title))
+            if not active:
+                return False, f"foreground window title {obs.title!r} does not match app {expect['app_active']!r}"
         if expect.get("media_playing"):
-            try:
-                playing = self.session.page.evaluate(
-                    "() => { const v=document.querySelector('video'); return !!v && !v.paused && !v.ended && v.readyState>2; }")
-            except Exception as e:  # noqa: BLE001
-                return False, f"cannot inspect media: {e}"
+            if self.session and self.session.page:
+                try:
+                    playing = self.session.page.evaluate(
+                        "() => { const v=document.querySelector('video'); return !!v && !v.paused && !v.ended && v.readyState>2; }")
+                except Exception as e:  # noqa: BLE001
+                    return False, f"cannot inspect media: {e}"
+            else:
+                playing = any("pause" in low(e.name) for e in obs.elements)
             if not playing:
                 return False, "no video is playing"
         return True, "expected outcome confirmed"
